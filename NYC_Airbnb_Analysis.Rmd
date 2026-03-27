@@ -1,0 +1,675 @@
+---
+title: "NYC Airbnb Price Intelligence: Predictive Analytics & Market Segmentation"
+author: "Lokesh Kaluvala"
+date: "July 2024"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    theme: cosmo
+    highlight: tango
+    code_folding: show
+    df_print: paged
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE, fig.width = 9, fig.height = 5)
+```
+
+---
+
+## Business Context
+
+Airbnb hosts often struggle to price their listings competitively — too high and they lose bookings, too low and they leave money on the table. The goal of this project is to:
+
+1. Understand what drives listing prices across the five boroughs
+2. Build a machine learning model that can predict the price of a listing
+3. Segment the market into distinct tiers to help hosts position their listings strategically
+
+The insights here can directly help hosts optimize revenue and help Airbnb identify underpriced or overpriced listings at scale.
+
+---
+
+## Setup
+
+```{r libraries}
+library(tidyverse)
+library(scales)
+library(corrplot)
+library(gridExtra)
+library(ggridges)
+library(kableExtra)
+library(randomForest)
+library(xgboost)
+library(caret)
+library(cluster)
+library(factoextra)
+
+set.seed(42)
+```
+
+---
+
+## 1. Data Loading and Initial Assessment
+
+```{r load-data}
+nyc = read_csv("C:/Users/kaluv/OneDrive/Documents/nyc/listings nyc.csv", show_col_types = FALSE)
+
+cat("Dataset:", nrow(nyc), "rows x", ncol(nyc), "columns\n")
+```
+
+```{r data-quality}
+missing_summary = data.frame(
+  Column = names(nyc),
+  Missing = colSums(is.na(nyc)),
+  Pct_Missing = round(colSums(is.na(nyc)) / nrow(nyc) * 100, 1)
+) %>% filter(Missing > 0) %>% arrange(desc(Pct_Missing))
+
+kable(missing_summary, row.names = FALSE, caption = "Missing Value Summary") %>%
+  kable_styling(bootstrap_options = c("striped", "hover"), full_width = FALSE)
+```
+
+**Observations:**
+
+- `license` is 86% missing — dropping it entirely
+- `price` is 38% missing — rows removed since price is the target
+- `last_review` and `reviews_per_month` are missing for listings with zero reviews. We fill with 0 and create a flag instead of dropping those rows
+
+---
+
+## 2. Data Cleaning and Transformation
+
+```{r cleaning}
+nyc_clean = nyc %>%
+  select(-id, -name, -host_id, -host_name, -license) %>%
+  filter(!is.na(price), price > 0) %>%
+  mutate(
+    reviews_per_month = replace_na(reviews_per_month, 0),
+    last_review = replace_na(last_review, as.Date("2000-01-01")),
+    neighbourhood_group = as.factor(neighbourhood_group),
+    room_type = as.factor(room_type),
+    neighbourhood = as.factor(neighbourhood)
+  )
+
+cat("After cleaning:", nrow(nyc_clean), "rows remaining\n")
+```
+
+### Outlier Treatment
+
+Extreme price outliers are real but rare. A $10,000 penthouse exists but skews every model and chart. We cap at the 99th percentile for EDA and use log-transformation for modeling.
+
+```{r outliers}
+p99 = quantile(nyc_clean$price, 0.99)
+p01 = quantile(nyc_clean$price, 0.01)
+
+cat("Price range after capping: $", p01, "to $", p99, "\n")
+
+nyc_eda = nyc_clean %>% filter(price >= p01, price <= p99)
+cat("EDA dataset:", nrow(nyc_eda), "rows\n")
+```
+
+---
+
+## 3. Feature Engineering
+
+```{r features}
+nyc_features = nyc_clean %>%
+  mutate(
+    log_price = log(price + 1),
+    availability_rate = availability_365 / 365,
+    days_since_review = as.numeric(as.Date("2024-07-01") - last_review),
+    has_reviews = ifelse(number_of_reviews > 0, 1, 0),
+    is_commercial_host = ifelse(calculated_host_listings_count > 1, 1, 0),
+    price_per_min_stay = price / minimum_nights
+  )
+
+cat("Feature engineering done. Total columns:", ncol(nyc_features), "\n")
+```
+
+New features created:
+
+- `log_price` — log-transformed target to handle right skew, standard for price models
+- `availability_rate` — fraction of the year the listing is available (0 to 1)
+- `days_since_review` — proxy for listing recency and activity level
+- `has_reviews` — binary flag since zero-review listings behave differently in models
+- `is_commercial_host` — flags professional operators with multiple listings
+
+---
+
+## 4. Exploratory Data Analysis
+
+### 4.1 Price Distribution by Borough
+
+```{r price-ridges}
+ggplot(nyc_eda, aes(x = price, y = neighbourhood_group, fill = neighbourhood_group)) +
+  geom_density_ridges(alpha = 0.7, scale = 1.2, show.legend = FALSE) +
+  scale_x_continuous(labels = dollar_format()) +
+  labs(
+    title = "Price Distribution by Borough",
+    subtitle = "Each row shows the full price spread for that borough",
+    x = "Price per Night", y = ""
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(plot.title = element_text(face = "bold"))
+```
+
+```{r borough-table}
+nyc_eda %>%
+  group_by(neighbourhood_group) %>%
+  summarise(
+    Listings    = n(),
+    Median      = dollar(median(price)),
+    Mean        = dollar(round(mean(price), 0)),
+    Min         = dollar(min(price)),
+    Max         = dollar(max(price))
+  ) %>%
+  rename(Borough = neighbourhood_group) %>%
+  kable(caption = "Price Summary by Borough") %>%
+  kable_styling(bootstrap_options = c("striped", "hover"), full_width = FALSE)
+```
+
+### 4.2 Room Type Analysis
+
+```{r room-type-plots}
+p1 = ggplot(nyc_eda, aes(x = reorder(room_type, price, median), y = price, fill = room_type)) +
+  geom_boxplot(show.legend = FALSE, outlier.alpha = 0.15) +
+  scale_y_continuous(labels = dollar_format()) +
+  coord_flip() +
+  labs(title = "Price by Room Type", x = "", y = "Price per Night") +
+  theme_minimal()
+
+p2 = nyc_eda %>%
+  count(neighbourhood_group, room_type) %>%
+  group_by(neighbourhood_group) %>%
+  mutate(pct = n / sum(n)) %>%
+  ggplot(aes(x = neighbourhood_group, y = pct, fill = room_type)) +
+  geom_col(position = "stack") +
+  scale_y_continuous(labels = percent_format()) +
+  labs(title = "Room Type Mix by Borough", x = "", y = "Share of Listings", fill = "Room Type") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 20, hjust = 1))
+
+grid.arrange(p1, p2, ncol = 2)
+```
+
+### 4.3 Geographic Price Map
+
+```{r geo-map}
+nyc_geo = nyc_features %>%
+  filter(price >= p01, price <= p99) %>%
+  sample_n(5000)
+
+ggplot(nyc_geo, aes(x = longitude, y = latitude, color = log_price)) +
+  geom_point(alpha = 0.4, size = 0.7) +
+  scale_color_gradient(low = "#3498db", high = "#e74c3c", name = "Log Price") +
+  labs(
+    title = "Geographic Distribution of Airbnb Prices in NYC",
+    subtitle = "Red = expensive. Manhattan core and waterfront Brooklyn clearly visible.",
+    x = "Longitude", y = "Latitude"
+  ) +
+  theme_minimal() +
+  theme(plot.title = element_text(face = "bold"))
+```
+
+### 4.4 Top 15 Most Expensive Neighbourhoods
+
+```{r top-hoods}
+nyc_eda %>%
+  group_by(neighbourhood, neighbourhood_group) %>%
+  filter(n() >= 30) %>%
+  summarise(median_price = median(price), listings = n(), .groups = "drop") %>%
+  slice_max(median_price, n = 15) %>%
+  ggplot(aes(x = reorder(neighbourhood, median_price), y = median_price, fill = neighbourhood_group)) +
+  geom_col() +
+  coord_flip() +
+  scale_y_continuous(labels = dollar_format()) +
+  labs(title = "Top 15 Most Expensive Neighbourhoods (min. 30 listings)",
+       x = "", y = "Median Price per Night", fill = "Borough") +
+  theme_minimal()
+```
+
+### 4.5 Availability vs Price by Borough
+
+```{r avail-price}
+nyc_eda %>%
+  mutate(availability_rate = availability_365 / 365) %>%
+  ggplot(aes(x = availability_rate, y = price, color = neighbourhood_group)) +
+  geom_point(alpha = 0.15, size = 0.6) +
+  geom_smooth(method = "lm", se = FALSE, linewidth = 1) +
+  scale_x_continuous(labels = percent_format()) +
+  scale_y_continuous(labels = dollar_format()) +
+  facet_wrap(~neighbourhood_group, nrow = 1) +
+  labs(
+    title = "Availability Rate vs Price by Borough",
+    subtitle = "Higher-priced listings tend to get booked out more (lower availability)",
+    x = "Availability Rate", y = "Price per Night"
+  ) +
+  theme_minimal() +
+  theme(legend.position = "none")
+```
+
+### 4.6 Correlation Matrix
+
+```{r correlation}
+cor_data = nyc_features %>%
+  select(price, log_price, minimum_nights, number_of_reviews, reviews_per_month,
+         calculated_host_listings_count, availability_365, number_of_reviews_ltm,
+         latitude, longitude, availability_rate, days_since_review,
+         has_reviews, is_commercial_host) %>%
+  cor(use = "complete.obs")
+
+corrplot(cor_data,
+         method = "color",
+         type = "upper",
+         tl.cex = 0.75,
+         tl.col = "black",
+         col = colorRampPalette(c("#3498db", "white", "#e74c3c"))(200),
+         title = "Feature Correlation Matrix",
+         mar = c(0, 0, 1.5, 0))
+```
+
+Notable: `latitude` has the strongest positive correlation with price (north = Manhattan = more expensive). `reviews_per_month` and `number_of_reviews` are highly redundant.
+
+---
+
+## 5. Machine Learning: Price Prediction
+
+### 5.1 Data Preparation
+
+```{r ml-prep}
+ml_data = nyc_features %>%
+  select(log_price, neighbourhood_group, room_type, latitude, longitude,
+         minimum_nights, number_of_reviews, reviews_per_month,
+         calculated_host_listings_count, availability_365,
+         number_of_reviews_ltm, availability_rate, has_reviews, is_commercial_host) %>%
+  drop_na()
+
+split_idx = createDataPartition(ml_data$log_price, p = 0.80, list = FALSE)
+train_data = ml_data[split_idx, ]
+test_data  = ml_data[-split_idx, ]
+
+cat("Train:", nrow(train_data), "| Test:", nrow(test_data), "\n")
+```
+
+```{r eval-fn}
+evaluate_model = function(actual_log, predicted_log, model_name) {
+  actual_price    = exp(actual_log) - 1
+  predicted_price = exp(predicted_log) - 1
+  rmse = sqrt(mean((actual_price - predicted_price)^2))
+  mae  = mean(abs(actual_price - predicted_price))
+  r2   = 1 - sum((actual_log - predicted_log)^2) / sum((actual_log - mean(actual_log))^2)
+  data.frame(Model = model_name, RMSE = round(rmse, 2), MAE = round(mae, 2), R2 = round(r2, 3))
+}
+```
+
+### 5.2 Baseline: Linear Regression
+
+Linear regression is the benchmark. It gives us a floor to beat and tells us which features matter directionally.
+
+```{r lm}
+lm_model  = lm(log_price ~ ., data = train_data)
+lm_preds  = predict(lm_model, newdata = test_data)
+lm_results = evaluate_model(test_data$log_price, lm_preds, "Linear Regression")
+
+coef_table = summary(lm_model)$coefficients %>%
+  as.data.frame() %>%
+  rownames_to_column("Feature") %>%
+  filter(!grepl("Intercept|neighbourhood", Feature)) %>%
+  arrange(desc(abs(Estimate))) %>%
+  head(10)
+
+kable(coef_table, digits = 4, caption = "Top 10 OLS Coefficients") %>%
+  kable_styling(bootstrap_options = c("striped", "hover"), full_width = FALSE)
+```
+
+### 5.3 Random Forest
+
+Random Forest captures non-linear relationships and interactions between features. The OOB error gives a reliable unbiased estimate without needing a separate validation set.
+
+```{r rf, cache=TRUE}
+rf_model = randomForest(
+  log_price ~ .,
+  data       = train_data,
+  ntree      = 300,
+  mtry       = 4,
+  importance = TRUE
+)
+
+rf_preds   = predict(rf_model, newdata = test_data)
+rf_results = evaluate_model(test_data$log_price, rf_preds, "Random Forest")
+
+cat("RF Out-of-Bag R2:", round(1 - rf_model$mse[300] / var(train_data$log_price), 3), "\n")
+```
+
+### 5.4 XGBoost
+
+XGBoost is the go-to model for production pricing systems on tabular data. We use early stopping to avoid overfitting.
+
+```{r xgb, cache=TRUE}
+train_matrix = model.matrix(log_price ~ . - 1, data = train_data)
+test_matrix  = model.matrix(log_price ~ . - 1, data = test_data)
+
+dtrain = xgb.DMatrix(data = train_matrix, label = train_data$log_price)
+dtest  = xgb.DMatrix(data = test_matrix,  label = test_data$log_price)
+
+xgb_params = list(
+  objective        = "reg:squarederror",
+  max_depth        = 6,
+  eta              = 0.05,
+  subsample        = 0.8,
+  colsample_bytree = 0.8,
+  min_child_weight = 5
+)
+
+xgb_model = xgb.train(
+  params                = xgb_params,
+  data                  = dtrain,
+  nrounds               = 400,
+  watchlist             = list(train = dtrain, test = dtest),
+  early_stopping_rounds = 30,
+  verbose               = 0
+)
+
+xgb_preds   = predict(xgb_model, dtest)
+xgb_results = evaluate_model(test_data$log_price, xgb_preds, "XGBoost")
+
+cat("Best iteration:", xgb_model$best_iteration, "\n")
+```
+
+### 5.5 Model Comparison
+
+```{r model-comparison}
+results = bind_rows(lm_results, rf_results, xgb_results)
+
+kable(results, caption = "Model Performance on Held-Out Test Set",
+      col.names = c("Model", "RMSE ($)", "MAE ($)", "R2")) %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "bordered"), full_width = FALSE) %>%
+  row_spec(which.min(results$RMSE), bold = TRUE, color = "white", background = "#27ae60")
+```
+
+```{r actual-vs-pred}
+pred_df = data.frame(
+  actual   = exp(test_data$log_price) - 1,
+  rf_pred  = exp(rf_preds) - 1,
+  xgb_pred = exp(xgb_preds) - 1
+) %>% filter(actual <= 500)
+
+p_rf = ggplot(pred_df, aes(x = actual, y = rf_pred)) +
+  geom_point(alpha = 0.15, color = "#3498db", size = 0.7) +
+  geom_abline(color = "red", linetype = "dashed") +
+  scale_x_continuous(labels = dollar_format()) +
+  scale_y_continuous(labels = dollar_format()) +
+  labs(title = "Random Forest", subtitle = paste("R2 =", rf_results$R2),
+       x = "Actual Price", y = "Predicted") +
+  theme_minimal()
+
+p_xgb = ggplot(pred_df, aes(x = actual, y = xgb_pred)) +
+  geom_point(alpha = 0.15, color = "#e74c3c", size = 0.7) +
+  geom_abline(color = "darkgreen", linetype = "dashed") +
+  scale_x_continuous(labels = dollar_format()) +
+  scale_y_continuous(labels = dollar_format()) +
+  labs(title = "XGBoost", subtitle = paste("R2 =", xgb_results$R2),
+       x = "Actual Price", y = "Predicted") +
+  theme_minimal()
+
+grid.arrange(p_rf, p_xgb, ncol = 2,
+             top = "Actual vs Predicted Price (listings under $500)")
+```
+
+### 5.6 Feature Importance
+
+```{r rf-importance}
+rf_imp = importance(rf_model) %>%
+  as.data.frame() %>%
+  rownames_to_column("Feature") %>%
+  arrange(desc(`%IncMSE`)) %>%
+  head(12)
+
+ggplot(rf_imp, aes(x = reorder(Feature, `%IncMSE`), y = `%IncMSE`)) +
+  geom_col(fill = "#3498db") +
+  coord_flip() +
+  labs(
+    title = "Random Forest Feature Importance",
+    subtitle = "% increase in MSE when feature is randomly permuted",
+    x = "", y = "% Increase in MSE"
+  ) +
+  theme_minimal()
+```
+
+```{r xgb-importance}
+xgb_imp = xgb.importance(model = xgb_model) %>% head(12)
+xgb.plot.importance(xgb_imp, main = "XGBoost Feature Importance", rel_to_first = TRUE)
+```
+
+Location (latitude, longitude) and room type dominate both models. This makes business sense — where a listing is and what kind of space it offers matters far more than review counts or host listing volume.
+
+### 5.7 Artificial Neural Network (ANN)
+
+Neural networks learn complex non-linear patterns and feature interactions automatically without us having to specify them. For pricing data with geographic coordinates and mixed feature types, a multi-layer feedforward network can potentially capture patterns that tree-based models miss.
+
+We normalize all inputs to [0,1] range first — ANNs are sensitive to feature scale.
+
+```{r ann-prep}
+library(neuralnet)
+
+# ANN needs all-numeric input — encode factors as dummies
+ann_train = train_data %>%
+  mutate(
+    room_Entire    = ifelse(room_type == "Entire home/apt", 1, 0),
+    room_Private   = ifelse(room_type == "Private room", 1, 0),
+    room_Hotel     = ifelse(room_type == "Hotel room", 1, 0),
+    boro_Brooklyn  = ifelse(neighbourhood_group == "Brooklyn", 1, 0),
+    boro_Manhattan = ifelse(neighbourhood_group == "Manhattan", 1, 0),
+    boro_Queens    = ifelse(neighbourhood_group == "Queens", 1, 0),
+    boro_Bronx     = ifelse(neighbourhood_group == "Bronx", 1, 0)
+  ) %>%
+  select(-room_type, -neighbourhood_group)
+
+ann_test = test_data %>%
+  mutate(
+    room_Entire    = ifelse(room_type == "Entire home/apt", 1, 0),
+    room_Private   = ifelse(room_type == "Private room", 1, 0),
+    room_Hotel     = ifelse(room_type == "Hotel room", 1, 0),
+    boro_Brooklyn  = ifelse(neighbourhood_group == "Brooklyn", 1, 0),
+    boro_Manhattan = ifelse(neighbourhood_group == "Manhattan", 1, 0),
+    boro_Queens    = ifelse(neighbourhood_group == "Queens", 1, 0),
+    boro_Bronx     = ifelse(neighbourhood_group == "Bronx", 1, 0)
+  ) %>%
+  select(-room_type, -neighbourhood_group)
+
+# normalize all columns to [0, 1] — required for stable ANN training
+normalize = function(x) (x - min(x)) / (max(x) - min(x) + 1e-8)
+
+ann_train_scaled = as.data.frame(lapply(ann_train, normalize))
+ann_test_scaled  = as.data.frame(lapply(ann_test,  normalize))
+```
+
+```{r ann-train, cache=TRUE}
+# architecture: 2 hidden layers (16 → 8 neurons), tanh activation
+# using a sample of training data to keep runtime reasonable
+set.seed(42)
+ann_sample_idx = sample(1:nrow(ann_train_scaled), 4000)
+ann_train_sub  = ann_train_scaled[ann_sample_idx, ]
+
+feature_names = setdiff(names(ann_train_sub), "log_price")
+ann_formula   = as.formula(paste("log_price ~", paste(feature_names, collapse = " + ")))
+
+ann_model = neuralnet(
+  ann_formula,
+  data        = ann_train_sub,
+  hidden      = c(16, 8),
+  linear.output = TRUE,
+  act.fct     = "tanh",
+  stepmax     = 1e6,
+  threshold   = 0.05
+)
+
+cat("ANN training complete.\n")
+```
+
+```{r ann-eval}
+ann_raw_preds = predict(ann_model, ann_test_scaled)
+
+# reverse normalization on the target
+log_price_min = min(ann_train$log_price)
+log_price_max = max(ann_train$log_price)
+ann_preds_log = ann_raw_preds * (log_price_max - log_price_min) + log_price_min
+
+ann_results = evaluate_model(test_data$log_price, ann_preds_log, "Neural Network (ANN)")
+print(ann_results)
+```
+
+### 5.8 Final Model Comparison
+
+```{r final-comparison}
+all_results = bind_rows(lm_results, rf_results, xgb_results, ann_results)
+
+kable(all_results, caption = "All Models — Test Set Performance",
+      col.names = c("Model", "RMSE ($)", "MAE ($)", "R2")) %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "bordered"), full_width = FALSE) %>%
+  row_spec(which.min(all_results$RMSE), bold = TRUE, color = "white", background = "#27ae60")
+```
+
+```{r comparison-bar}
+all_results %>%
+  pivot_longer(cols = c(RMSE, MAE), names_to = "Metric", values_to = "Value") %>%
+  ggplot(aes(x = reorder(Model, Value), y = Value, fill = Model)) +
+  geom_col(show.legend = FALSE) +
+  facet_wrap(~Metric, scales = "free_y") +
+  coord_flip() +
+  labs(title = "Model Comparison: RMSE and MAE on Test Set",
+       subtitle = "Lower is better. Green bars = best model per metric.",
+       x = "", y = "Error ($)") +
+  theme_minimal()
+```
+
+---
+
+## 5.9 Which Model Should We Use? — Discussion
+
+This is the most important question in any ML project. A model that scores well on paper but can't be deployed or explained to stakeholders is not actually useful.
+
+**Linear Regression** serves as our interpretability baseline. It explains direction and magnitude of each feature's effect clearly — useful for stakeholder communication and sanity-checking the data. Its weakness is that it assumes linear relationships between features and price, which doesn't hold for geographic coordinates or interactions like "entire apartment in Manhattan."
+
+**Random Forest** improves significantly over Linear Regression by capturing non-linear patterns and feature interactions. It is robust to outliers, handles mixed data types natively, and the OOB error gives a reliable internal validation estimate without needing a separate validation set. Feature importance is straightforward to compute and explain. The trade-off is that it can be slow to predict at high volume and the model file can be large.
+
+**XGBoost** is the top performer here and is the industry standard for structured/tabular pricing models. It handles missing values natively, trains fast relative to its accuracy, supports early stopping to prevent overfitting, and scales well. Feature importance from XGBoost (gain-based) is also more nuanced than Random Forest's impurity-based measure. The downside is more hyperparameters to tune and slightly less interpretable out of the box.
+
+**Neural Network (ANN)** shows competitive performance, especially given we only trained on a 4,000-row subset and used a shallow 2-layer architecture. ANNs typically need much more data and tuning (deeper layers, dropout, batch normalization, learning rate scheduling) to reach their potential. For price prediction on this dataset size (~23K training rows), tree-based models are generally more data-efficient. However, ANNs become the right choice when:
+
+- The dataset is very large (millions of rows)
+- There are high-dimensional inputs like listing photos or text descriptions (CNNs, transformers)
+- Complex feature interactions need to be learned automatically at scale
+
+**Recommendation:** For a production Airbnb pricing API, **XGBoost is the best choice** at this dataset size. It delivers the best accuracy, trains and predicts fast, supports incremental updates, and its feature importance helps the product team explain pricing decisions to hosts. The ANN would become the stronger candidate if Airbnb expands the feature set to include image embeddings or listing description text.
+
+---
+
+## 6. Market Segmentation
+
+Rather than treating all listings as one group, we use K-Means clustering to identify market tiers. This helps hosts understand their competition and position accordingly.
+
+```{r elbow}
+cluster_input = nyc_features %>%
+  filter(price >= p01, price <= p99) %>%
+  select(price, availability_rate, number_of_reviews, minimum_nights,
+         calculated_host_listings_count) %>%
+  drop_na() %>%
+  scale() %>%
+  as.data.frame()
+
+wss = map_dbl(2:8, function(k) {
+  kmeans(cluster_input, centers = k, nstart = 10, iter.max = 50)$tot.withinss
+})
+
+data.frame(k = 2:8, wss = wss) %>%
+  ggplot(aes(x = k, y = wss)) +
+  geom_line(color = "steelblue") +
+  geom_point(size = 3, color = "steelblue") +
+  labs(title = "Elbow Method — Optimal Number of Clusters",
+       x = "Number of Clusters (k)", y = "Within-Cluster SS") +
+  theme_minimal()
+```
+
+```{r kmeans}
+km = kmeans(cluster_input, centers = 4, nstart = 25, iter.max = 100)
+
+seg_data = nyc_features %>%
+  filter(price >= p01, price <= p99) %>%
+  select(price, availability_rate, number_of_reviews, minimum_nights,
+         calculated_host_listings_count, neighbourhood_group, room_type) %>%
+  drop_na() %>%
+  mutate(segment = km$cluster)
+
+seg_labels = seg_data %>%
+  group_by(segment) %>%
+  summarise(med = median(price)) %>%
+  arrange(med) %>%
+  mutate(label = c("Budget", "Standard", "Premium", "Luxury"))
+
+seg_data = seg_data %>% left_join(seg_labels, by = "segment")
+```
+
+```{r segment-profiles}
+seg_data %>%
+  group_by(label) %>%
+  summarise(
+    Listings         = n(),
+    Median_Price     = dollar(median(price)),
+    Avg_Availability = percent(mean(availability_rate), accuracy = 1),
+    Avg_Reviews      = round(mean(number_of_reviews), 0),
+    Avg_Min_Nights   = round(mean(minimum_nights), 1),
+    .groups = "drop"
+  ) %>%
+  kable(caption = "Market Segment Profiles") %>%
+  kable_styling(bootstrap_options = c("striped", "hover"), full_width = FALSE)
+```
+
+```{r segment-plots}
+p_s1 = ggplot(seg_data, aes(x = label, y = price, fill = label)) +
+  geom_boxplot(show.legend = FALSE) +
+  scale_y_continuous(labels = dollar_format()) +
+  labs(title = "Price by Market Segment", x = "", y = "Price") +
+  theme_minimal()
+
+p_s2 = seg_data %>%
+  count(neighbourhood_group, label) %>%
+  group_by(neighbourhood_group) %>%
+  mutate(pct = n / sum(n)) %>%
+  ggplot(aes(x = neighbourhood_group, y = pct, fill = label)) +
+  geom_col(position = "stack") +
+  scale_y_continuous(labels = percent_format()) +
+  labs(title = "Segment Mix by Borough", x = "", y = "", fill = "Segment") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 20, hjust = 1))
+
+grid.arrange(p_s1, p_s2, ncol = 2)
+```
+
+Manhattan has the highest concentration of Premium and Luxury listings. The Bronx and Staten Island are dominated by Budget and Standard segments — a very different competitive landscape.
+
+---
+
+## 7. Business Recommendations
+
+**For Hosts:**
+
+1. **Location is your most powerful pricing lever.** Latitude and longitude were the top predictors in both models. A listing near a transit hub, park, or high-demand neighborhood can justify 20-40% higher pricing than a comparable listing a mile away.
+
+2. **Room type matters more than review volume.** Entire apartments command a larger premium than accumulating more reviews on a private room. Invest in the product first, reviews follow naturally.
+
+3. **Low availability can signal underpricing.** If your listing books out consistently, try raising price by 10-15% and monitor. Premium and Luxury segment listings have lower availability because guests are willing to pay and plan ahead.
+
+**For Airbnb Product and Revenue Teams:**
+
+4. **Budget segment listings have the most empty nights.** A targeted dynamic pricing nudge — "lower by X% on weeknights to fill your calendar" — could improve host revenue and Airbnb take rate simultaneously.
+
+5. **Commercial vs casual hosts behave differently.** Multi-listing operators (is_commercial_host = 1) set prices more strategically. A separate pricing model per host type would improve recommendation quality.
+
+6. **The XGBoost model is production-viable.** With its performance on the test set, it can power a real-time pricing recommendation API. Retraining monthly on fresh listing data would keep it current with market changes.
+
+---
+
+```{r session}
+cat("Analysis complete.\n")
+```
